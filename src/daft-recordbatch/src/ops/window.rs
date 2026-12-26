@@ -2,7 +2,7 @@ use arrow::{array::NullBufferBuilder, buffer::NullBuffer};
 use common_error::{DaftError, DaftResult};
 use daft_core::{array::ops::arrow::comparison::build_multi_array_is_equal, prelude::*};
 use daft_dsl::{
-    AggExpr, WindowBoundary, WindowExpr, WindowFrame,
+    AggExpr, ExprRef, WindowBoundary, WindowExpr, WindowFrame,
     expr::bound_expr::{BoundAggExpr, BoundExpr, BoundWindowExpr},
 };
 use daft_groupby::IntoGroups;
@@ -604,6 +604,69 @@ impl RecordBatch {
 
         let final_result_series = Series::concat(&result_series.iter().collect::<Vec<_>>())?;
         Ok(final_result_series.rename(name))
+    }
+
+    /// An aggregate over an ordered window without a frame, which in SQL is
+    /// `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`: of the rows up to and including
+    /// the current one, so rows that tie on `order_by` share a value. `self` is one partition,
+    /// already sorted by `order_by`.
+    pub fn window_agg_running_col(
+        &self,
+        name: &str,
+        window_expr: &BoundWindowExpr,
+        order_by: &[BoundExpr],
+        dtype: &DataType,
+    ) -> DaftResult<Series> {
+        let up_to_row = match window_expr.as_ref() {
+            // A frame recomputes `min` and `max` for every row, which is quadratic here.
+            WindowExpr::Agg(AggExpr::Min(input)) => self.running_extreme(input, Series::min)?,
+            WindowExpr::Agg(AggExpr::Max(input)) => self.running_extreme(input, Series::max)?,
+            _ => self.window_agg_dynamic_frame_col(
+                name,
+                window_expr,
+                order_by,
+                &[],
+                1,
+                dtype,
+                &WindowFrame {
+                    start: WindowBoundary::UnboundedPreceding,
+                    end: WindowBoundary::Offset(0),
+                },
+            )?,
+        };
+
+        // Give each row the value of the last row that ties with it.
+        let ranks = self.window_rank_col(name, order_by, false)?;
+        let ranks = ranks.u64()?;
+        let mut last_peer = vec![0u64; self.len()];
+        let mut end = 0;
+        for i in (0..self.len()).rev() {
+            if i + 1 == self.len() || ranks.get(i) != ranks.get(i + 1) {
+                end = i as u64;
+            }
+            last_peer[i] = end;
+        }
+
+        Ok(up_to_row
+            .take(&UInt64Array::from_vec("last_peer", last_peer))?
+            .rename(name))
+    }
+
+    /// `min` or `max` of the rows up to each row, from the previous result and the row itself.
+    fn running_extreme(
+        &self,
+        input: &ExprRef,
+        extreme: fn(&Series, Option<&GroupIndices>) -> DaftResult<Series>,
+    ) -> DaftResult<Series> {
+        let values = self.eval_expression(&BoundExpr::new_unchecked(input.clone()))?;
+        let mut results = Vec::with_capacity(self.len());
+        results.push(extreme(&values.slice(0, 1)?, None)?);
+        for i in 1..self.len() {
+            let row = values.slice(i, i + 1)?;
+            let both = Series::concat(&[&results[i - 1], &row])?;
+            results.push(extreme(&both, None)?);
+        }
+        Series::concat(&results.iter().collect::<Vec<_>>())
     }
 
     pub fn window_row_number_col(&self, name: &str) -> DaftResult<Series> {

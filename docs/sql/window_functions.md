@@ -106,7 +106,7 @@ FROM sales
 ```
 
 !!! note "Note"
-    When using aggregate functions with both `PARTITION BY` and `ORDER BY`, the default window frame includes all rows from the start of the partition up to the current row — equivalent to `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`.
+    When using aggregate functions with both `PARTITION BY` and `ORDER BY`, the default window frame includes all rows from the start of the partition up to the current row — equivalent to `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`, so rows with equal `ORDER BY` values get the same result.
 
 ## Window Frame Specification
 

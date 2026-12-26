@@ -4,7 +4,7 @@ use common_error::{DaftError, DaftResult};
 use common_metrics::ops::NodeType;
 use daft_core::prelude::*;
 use daft_dsl::{
-    Expr, WindowExpr,
+    WindowExpr,
     expr::bound_expr::{BoundExpr, BoundWindowExpr},
 };
 use daft_micropartition::MicroPartition;
@@ -178,13 +178,17 @@ impl BlockingSink for WindowPartitionAndOrderBySink {
                                         .zip(params.aliases.iter())
                                         .map(|(window_expr, name)| -> DaftResult<Series> {
                                             match window_expr.as_ref() {
-                                                WindowExpr::Agg(agg_expr) => {
-                                                    let agg = partition.eval_expression(
-                                                        &BoundExpr::new_unchecked(Arc::new(
-                                                            Expr::Agg(agg_expr.clone()),
-                                                        )),
-                                                    )?;
-                                                    Ok(agg.broadcast(partition.len())?.rename(name))
+                                                WindowExpr::Agg(_) => {
+                                                    let dtype = window_expr
+                                                        .as_ref()
+                                                        .to_field(&params.original_schema)?
+                                                        .dtype;
+                                                    partition.window_agg_running_col(
+                                                        name,
+                                                        window_expr,
+                                                        &params.order_by,
+                                                        &dtype,
+                                                    )
                                                 }
                                                 WindowExpr::RowNumber => {
                                                     partition.window_row_number_col(name)
