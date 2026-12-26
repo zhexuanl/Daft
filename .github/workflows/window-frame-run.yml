@@ -1,0 +1,85 @@
+name: Build and test the default window frame fix
+on:
+  push:
+    branches: [scratch/window-frame-run]
+permissions:
+  contents: read
+jobs:
+  python:
+    name: python (${{ matrix.code }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [with-fix, without-fix]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+      DAFT_ANALYTICS_ENABLED: 0
+    steps:
+    - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/share/swift /opt/hostedtoolcache/CodeQL && df -h /
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+    - name: Take the fix out, and keep its tests
+      if: matrix.code == 'without-fix'
+      run: |
+        git fetch -q https://github.com/Eventual-Inc/Daft.git main
+        git checkout $(git merge-base HEAD FETCH_HEAD) -- src
+        git diff --cached --stat
+    - uses: moonrepo/setup-rust@v1
+      with:
+        cache: false
+    - uses: astral-sh/setup-uv@v7
+      with:
+        python-version: "3.12"
+    - run: uv venv --seed .venv && uv sync --no-install-project --all-extras --all-groups
+    - name: Build
+      run: source .venv/bin/activate && maturin develop --uv
+    - name: Window tests, native runner
+      run: |
+        source .venv/bin/activate
+        DAFT_RUNNER=native pytest -q -p no:cacheprovider -n 2 tests/window tests/sql/test_window.py tests/sql/test_sample.py \
+          tests/dataframe/test_window_first_last_value.py tests/dataframe/test_clustering_propagation.py \
+          tests/io/test_data_source_clustering.py 2>&1 | tail -40; exit ${PIPESTATUS[0]}
+    - name: Window tests, Ray runner
+      if: success() || failure()
+      run: |
+        source .venv/bin/activate
+        DAFT_RUNNER=ray pytest -q -p no:cacheprovider tests/window tests/sql/test_window.py \
+          tests/dataframe/test_window_first_last_value.py 2>&1 | tail -40; exit ${PIPESTATUS[0]}
+    - name: How the time grows with one partition
+      if: success() || failure()
+      run: |
+        source .venv/bin/activate
+        DAFT_RUNNER=native timeout 600 python - <<'PY'
+        import time
+        import daft
+        from daft import Window, col
+        window = Window().partition_by("g").order_by("o")
+        for rows in (50_000, 200_000):
+            df = daft.from_pydict({"g": [0] * rows, "o": list(range(rows)), "v": [i % 101 for i in range(rows)]}).collect()
+            for name in ("sum", "mean", "count", "min", "max"):
+                start = time.monotonic()
+                df.select(getattr(col("v"), name)().over(window)).collect()
+                print(f"{rows:>8} {name:<6} {time.monotonic() - start:.2f} s")
+        PY
+    - name: Ruff on the changed tests
+      if: matrix.code == 'with-fix'
+      run: source .venv/bin/activate && ruff check tests/window/test_partition_order_by_agg.py && ruff format --check tests/window/test_partition_order_by_agg.py
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+    - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/share/swift
+    - uses: actions/checkout@v7
+    - uses: moonrepo/setup-rust@v1
+      with:
+        cache: false
+    - run: cargo fmt -p daft-recordbatch -p daft-local-execution -- --check
+    - run: cargo clippy --workspace --all-features --all-targets -- -D warnings
