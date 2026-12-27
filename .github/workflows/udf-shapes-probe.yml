@@ -1,0 +1,24 @@
+name: Probe plan shapes on the released wheel
+on:
+  push:
+    branches: [scratch/udf-shapes-probe]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      DAFT_ANALYTICS_ENABLED: 0
+      DAFT_PROGRESS_BAR: 0
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v6
+      with:
+        python-version: "3.12"
+    - run: python -m venv /tmp/venv && /tmp/venv/bin/pip install -q "daft[ray]==0.7.26"
+    - name: Native runner
+      run: mkdir -p /tmp/run && cp .github/scratch/shapes.py /tmp/run/ && cd /tmp/run && DAFT_RUNNER=native /tmp/venv/bin/python shapes.py
+    - name: Ray runner
+      if: success() || failure()
+      run: cd /tmp/run && DAFT_RUNNER=ray /tmp/venv/bin/python shapes.py 2>&1 | grep -E "SHAPE|^daft"
