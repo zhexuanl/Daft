@@ -1,0 +1,115 @@
+name: Build and test the UDF input fix
+on:
+  push:
+    branches: [scratch/udf-overwritten-column-run]
+permissions:
+  contents: read
+env:
+  RULE: src/daft-logical-plan/src/optimization/rules/split_udfs.rs
+  DAFT_ANALYTICS_ENABLED: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_INCREMENTAL: 0
+jobs:
+  python:
+    name: python (${{ matrix.rule }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        rule: [fixed, main, first-commit-only]
+    steps:
+    - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/share/swift /opt/hostedtoolcache/CodeQL && df -h /
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+    - name: Put back an older rule, and keep the tests
+      if: matrix.rule != 'fixed'
+      run: |
+        if [ "${{ matrix.rule }}" = main ]; then
+          git fetch -q https://github.com/Eventual-Inc/Daft.git main
+          old=$(git merge-base HEAD FETCH_HEAD)
+        else
+          old=$(git log --format=%H -1 --grep='^fix(optimizer): let a UDF read')
+        fi
+        { git show "$old:$RULE" | sed '/^#\[cfg(test)\]/,$d'
+          sed -n '/^#\[cfg(test)\]/,$p' "$RULE"; } > /tmp/rule.rs
+        cp /tmp/rule.rs "$RULE"
+        git diff --stat
+    - uses: moonrepo/setup-rust@v1
+      with:
+        cache: false
+    - uses: astral-sh/setup-uv@v7
+      with:
+        python-version: "3.12"
+    - run: uv venv --seed .venv && uv sync --no-install-project --all-extras --all-groups
+    - name: Build
+      run: source .venv/bin/activate && maturin develop --uv
+    - name: The table of shapes as a test, native runner
+      run: |
+        source .venv/bin/activate
+        DAFT_RUNNER=native pytest -q -p no:cacheprovider tests/udf/test_udf_column_names.py 2>&1 | grep -E "^FAILED|passed|failed"; exit ${PIPESTATUS[0]}
+    - name: The table of shapes as a test, Ray runner
+      if: success() || failure()
+      run: |
+        source .venv/bin/activate
+        DAFT_RUNNER=ray pytest -q -p no:cacheprovider tests/udf/test_udf_column_names.py 2>&1 | grep -E "^FAILED|passed|failed"; exit ${PIPESTATUS[0]}
+    - name: Every shape, native runner
+      if: success() || failure()
+      run: source .venv/bin/activate && DAFT_RUNNER=native DAFT_PROGRESS_BAR=0 python .github/scratch/shapes.py
+    - name: Every shape, Ray runner
+      if: success() || failure()
+      run: source .venv/bin/activate && DAFT_RUNNER=ray DAFT_PROGRESS_BAR=0 python .github/scratch/shapes.py 2>&1 | grep -E "SHAPE|^daft"
+    - name: UDF, expression, dataframe and SQL tests, native runner
+      if: matrix.rule == 'fixed' && (success() || failure())
+      run: |
+        source .venv/bin/activate
+        DAFT_RUNNER=native pytest -q -p no:cacheprovider -n 4 tests/udf tests/expressions tests/dataframe tests/sql 2>&1 | tail -40; exit ${PIPESTATUS[0]}
+    - name: UDF and expression tests, Ray runner
+      if: matrix.rule == 'fixed' && (success() || failure())
+      run: |
+        source .venv/bin/activate
+        DAFT_RUNNER=ray pytest -q -p no:cacheprovider tests/udf tests/expressions 2>&1 | tail -40; exit ${PIPESTATUS[0]}
+    - name: Ruff
+      if: matrix.rule == 'fixed' && (success() || failure())
+      run: source .venv/bin/activate && ruff check tests/udf && ruff format --check tests/udf
+  rust:
+    name: rust (${{ matrix.rule }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        rule: [fixed, main, first-commit-only]
+    steps:
+    - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/share/swift
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+    - name: Put back an older rule, and keep the tests
+      if: matrix.rule != 'fixed'
+      run: |
+        if [ "${{ matrix.rule }}" = main ]; then
+          git fetch -q https://github.com/Eventual-Inc/Daft.git main
+          old=$(git merge-base HEAD FETCH_HEAD)
+        else
+          old=$(git log --format=%H -1 --grep='^fix(optimizer): let a UDF read')
+        fi
+        { git show "$old:$RULE" | sed '/^#\[cfg(test)\]/,$d'
+          sed -n '/^#\[cfg(test)\]/,$p' "$RULE"; } > /tmp/rule.rs
+        cp /tmp/rule.rs "$RULE"
+        git diff --stat
+    - uses: moonrepo/setup-rust@v1
+      with:
+        cache: false
+    - name: Tests of the rule
+      run: cargo test -p daft-logical-plan --no-default-features split_udfs
+    - name: Tests of the crate
+      if: matrix.rule == 'fixed'
+      run: cargo test -p daft-logical-plan --no-default-features
+    - name: Format and lint
+      if: matrix.rule == 'fixed' && (success() || failure())
+      run: |
+        cargo fmt -p daft-logical-plan -- --check
+        cargo clippy --workspace --all-features --all-targets -- -D warnings
