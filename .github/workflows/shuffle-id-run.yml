@@ -1,7 +1,7 @@
 name: Build and test the shuffle ID fix
 on:
   push:
-    branches: [scratch/shuffle-id-run]
+    branches: ["scratch/shuffle-id-*"]
 permissions:
   contents: read
 jobs:
