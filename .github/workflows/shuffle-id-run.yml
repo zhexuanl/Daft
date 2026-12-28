@@ -1,0 +1,94 @@
+name: Build and test the shuffle ID fix
+on:
+  push:
+    branches: [scratch/shuffle-id-run]
+permissions:
+  contents: read
+jobs:
+  python:
+    name: python (${{ matrix.code }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [with-fix, without-fix]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+      DAFT_RUNNER: ray
+      DAFT_ANALYTICS_ENABLED: 0
+    steps:
+    - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/share/swift /opt/hostedtoolcache/CodeQL && df -h /
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+    - name: Take the fix out, and keep its test
+      if: matrix.code == 'without-fix'
+      run: |
+        git fetch -q https://github.com/Eventual-Inc/Daft.git main
+        git checkout $(git merge-base HEAD FETCH_HEAD) -- src
+        git diff --cached --stat
+    - uses: moonrepo/setup-rust@v1
+      with:
+        cache: false
+    - uses: astral-sh/setup-uv@v7
+      with:
+        python-version: "3.12"
+    - run: uv venv --seed .venv && uv sync --no-install-project --all-extras --all-groups
+    - name: Build
+      run: source .venv/bin/activate && maturin develop --uv
+    - name: The new test, five times
+      run: |
+        source .venv/bin/activate
+        failed=0
+        for i in 1 2 3 4 5; do
+          code=0
+          pytest -q -p no:cacheprovider tests/dataframe/test_shuffles.py -k two_drivers --durations=1 > one.log 2>&1 || code=$?
+          grep -E "passed|failed|did not return|exit codes of the drivers|s call " one.log | tail -5
+          [ $code = 0 ] || failed=$((failed+1))
+        done
+        echo "RESULT ${{ matrix.code }}: $failed of 5 failed"
+        [ "${{ matrix.code }}" = without-fix ] || [ $failed = 0 ]
+    - name: A driver that dies at its start fails the test at once, with both logs
+      if: matrix.code == 'with-fix'
+      run: |
+        source .venv/bin/activate
+        sed -i 's/^name, address, folder = .*/&\nassert name == 0, "planted crash of driver 1"/' tests/dataframe/test_shuffles.py
+        grep -n -B2 'planted crash' tests/dataframe/test_shuffles.py
+        code=0
+        pytest -q -p no:cacheprovider tests/dataframe/test_shuffles.py -k two_drivers --durations=1 > crash.log 2>&1 || code=$?
+        git checkout tests/dataframe/test_shuffles.py
+        grep -E "planted crash|exit codes of the drivers|--- [01]\.log|s call |passed|failed" crash.log | tail -20
+        seconds=$(grep -oE '^[0-9.]+s call' crash.log | cut -ds -f1)
+        echo "RESULT crash: pytest exit $code, the test took ${seconds}s"
+        [ $code != 0 ]
+        grep -q "AssertionError: planted crash of driver 1" crash.log
+        grep -q -- "--- 0.log" crash.log
+        awk -v s="$seconds" 'BEGIN { exit !(s != "" && s < 60) }'
+    - name: All shuffle tests
+      if: matrix.code == 'with-fix' && !cancelled()
+      run: source .venv/bin/activate && pytest -q -p no:cacheprovider -n 2 tests/dataframe/test_shuffles.py 2>&1 | tail -30; exit ${PIPESTATUS[0]}
+    - name: Flight shuffles of joins and sorts
+      if: matrix.code == 'with-fix' && !cancelled()
+      run: source .venv/bin/activate && pytest -q -p no:cacheprovider -n 2 tests/dataframe/test_joins.py tests/dataframe/test_sort.py -k flight 2>&1 | tail -15; exit ${PIPESTATUS[0]}
+    - name: Ruff on the changed test
+      if: matrix.code == 'with-fix' && !cancelled()
+      run: source .venv/bin/activate && ruff check tests/dataframe/test_shuffles.py && ruff format --check tests/dataframe/test_shuffles.py
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+    - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/share/swift
+    - uses: actions/checkout@v7
+    - uses: moonrepo/setup-rust@v1
+      with:
+        cache: false
+    - run: cargo fmt --all -- --check
+    - run: cargo clippy --workspace --all-features --all-targets -- -D warnings
+    - run: cargo test -p daft-distributed
+      if: success() || failure()
